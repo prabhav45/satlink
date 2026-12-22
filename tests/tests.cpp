@@ -59,6 +59,76 @@ static void test_ring_buffer() {
     CHECK(q.empty());
 }
 
+// Sends one whole frame to the ground. Returns true if it was acknowledged.
+static bool deliver(GroundStation& g, std::uint16_t seq, std::uint32_t time_ms) {
+    Frame f = encode(pack_telemetry(seq, {time_ms, 0, 0})), ack;
+    bool acked = false;
+    for (std::size_t i = 0; i < f.size; ++i) acked |= g.on_byte(f.bytes[i], ack);
+    return acked;
+}
+
+static void send_ack(Satellite& s, std::uint16_t seq) {
+    Packet p;
+    p.type = PacketType::Ack;
+    p.seq = seq;
+    Frame f = encode(p);
+    for (std::size_t i = 0; i < f.size; ++i) s.on_byte(f.bytes[i]);
+}
+
+static std::uint16_t seq_of(const Frame& f) {
+    return static_cast<std::uint16_t>((f.bytes[3] << 8) | f.bytes[4]);
+}
+
+static void test_ground_reorders() {
+    GroundStation g(65535);  // the gap spans the sequence number wrap
+    Telemetry t;
+    CHECK(deliver(g, 0, 101) && deliver(g, 1, 102));
+    CHECK(!g.read(t));  // still waiting for 65535
+    CHECK(deliver(g, 0, 101) && g.duplicates() == 1);
+    CHECK(deliver(g, 65535, 100));
+    for (std::uint32_t want = 100; want <= 102; ++want) CHECK(g.read(t) && t.time_ms == want);
+    CHECK(!g.read(t));
+    CHECK(deliver(g, 65535, 100) && g.duplicates() == 2 && !g.read(t));  // old packet: ACK only
+}
+
+static void test_ground_never_acks_what_it_cannot_keep() {
+    GroundStation g;
+    CHECK(deliver(g, kWindow - 1, 0));
+    CHECK(!deliver(g, kWindow, 0));
+}
+
+static void test_satellite_window() {
+    Satellite s(65530);
+    Frame f;
+    for (std::size_t i = 0; i < kWindow + 2; ++i) CHECK(s.record({}));
+    for (std::size_t i = 0; i < kWindow; ++i)
+        CHECK(s.poll(0, f) && seq_of(f) == static_cast<std::uint16_t>(65530 + i));
+    CHECK(!s.poll(0, f));  // window full
+
+    send_ack(s, 65531);    // not the oldest, so the window can't move yet
+    CHECK(!s.poll(1, f));
+    send_ack(s, 65530);    // now it moves past both
+    CHECK(s.poll(1, f) && seq_of(f) == static_cast<std::uint16_t>(65530 + kWindow));
+    CHECK(s.poll(1, f) && seq_of(f) == static_cast<std::uint16_t>(65531 + kWindow));
+    CHECK(!s.poll(1, f) && s.retransmits() == 0);
+
+    send_ack(s, 65533);
+    CHECK(s.poll(Satellite::kTimeoutMs, f) && seq_of(f) == 65532);
+    CHECK(s.poll(Satellite::kTimeoutMs, f) && seq_of(f) == 65534);  // 65533 is not resent
+    CHECK(s.retransmits() == 2);
+}
+
+static void test_samples_faster_than_round_trip() {
+    for (std::uint32_t seed = 1; seed <= 20; ++seed) {
+        SimConfig c;
+        c.rng_seed = seed;
+        c.sample_every_ms = 20;
+        c.first_seq = 65000;
+        SimResult r = run_simulation(c);
+        CHECK(r.finished && r.delivered == c.samples && r.wrong == 0 && r.overruns == 0);
+    }
+}
+
 static void test_bad_link_loses_nothing() {
     for (std::uint32_t seed = 1; seed <= 20; ++seed) {
         SimConfig c;
@@ -76,6 +146,10 @@ int main() {
     test_every_single_bit_flip_is_rejected();
     test_recovers_after_noise();
     test_ring_buffer();
+    test_ground_reorders();
+    test_ground_never_acks_what_it_cannot_keep();
+    test_satellite_window();
+    test_samples_faster_than_round_trip();
     test_bad_link_loses_nothing();
     std::puts(failures ? "TESTS FAILED" : "all tests passed");
     return failures != 0;

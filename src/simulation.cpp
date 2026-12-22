@@ -61,11 +61,12 @@ SimResult run_simulation(const SimConfig& c) {
         if (sat.poll(now, f)) down.send(f, now);
         while (down.receive(f, now)) {
             for (std::size_t i = 0; i < f.size; ++i) {
-                auto got = ground.on_byte(f.bytes[i]);
-                if (got.send_ack) up.send(got.ack, now);
-                if (got.new_data) {
+                Frame ack;
+                if (ground.on_byte(f.bytes[i], ack)) up.send(ack, now);
+                Telemetry got;
+                while (ground.read(got)) {
                     ++r.delivered;
-                    if (expected.empty() || !same(expected.front(), got.data)) ++r.wrong;
+                    if (expected.empty() || !same(expected.front(), got)) ++r.wrong;
                     if (!expected.empty()) expected.pop_front();
                 }
             }

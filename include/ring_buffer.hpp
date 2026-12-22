@@ -20,6 +20,7 @@ public:
         --count_;
     }
     const T& front() const { return items_[head_]; }  // only valid when not empty
+    T& operator[](std::size_t i) { return items_[(head_ + i) % N]; }  // 0 is the front; needs i < size()
     bool empty() const { return count_ == 0; }
     std::size_t size() const { return count_; }
 
